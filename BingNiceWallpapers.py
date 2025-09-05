@@ -5,6 +5,7 @@ from PyQt5.QtNetwork import *
 from ConfigWindow import ConfigWindow
 import os
 import json
+import re
 import sys
 import shutil
 import subprocess
@@ -16,20 +17,17 @@ import random
 # 记录错误
 import logging
 import logging.handlers
-appDataDir = os.path.join(QStandardPaths.writableLocation(QStandardPaths.MusicLocation), 'BingNiceWallpapers')
+appDataDir = os.path.join(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation), 'BingNiceWallpapers')
 # print(appDataDir)
 os.makedirs(appDataDir, exist_ok=True)  # exist_ok=True 意味着若存在就不会创建了
 
 twoNewlineHandler = logging.handlers.RotatingFileHandler(filename=os.path.join(appDataDir, 'BingNiceWallpapers.log'), maxBytes=1024 * 1024, backupCount=1)
 twoNewlineHandler.terminator = os.linesep * 2
 logging.basicConfig(format='%(asctime)s %(message)s', datefmt='%m/%d %I:%M:%S %p', handlers=[twoNewlineHandler])
-
-
 def uncaughtExceptionHandler(type_, value, traceback):
     print(type_, value, traceback)
     # 因为基本上在主程序之后运行，所以不需要自建application
     logging.error("Uncaught exception", exc_info=(type_, value, traceback))
-
     # sys.exit(1)
 sys.excepthook = uncaughtExceptionHandler
 
@@ -83,6 +81,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
         self.messageClicked.connect(lambda: open_containing_folder(self.likedWallpaperDir))
         self.replySet = set()
         self.reply2imgName = {}
+        self.reply2imgFormat = {}
         self.process = QProcess()
         self.process.start("gsettings", ['set', 'org.gnome.desktop.background', 'picture-options', "centered"])
 #        self.destroyed.connect(self.closeEvent)
@@ -100,6 +99,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
         self.checkUpdate()
 
     def getJson(self):
+        self.handledImgName = []
         if os.listdir(self.wallpaperDir):
             print(QFileInfo(self.wallpaperDir).lastModified(), QDateTime.currentDateTime())
             imageNum = min(QFileInfo(self.wallpaperDir).lastModified().daysTo(QDateTime.currentDateTime()), QDateTime.currentDateTime().date().day())  # 抉择于上次壁纸更新时间与今日的时间差和本月过了几天
@@ -107,7 +107,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
             imageNum = 24  # QDateTime.currentDateTime().date().day()
 
         for i in range(imageNum - 1, -1, -1):  # 倒着来是为了最后一次总可以下载到壁纸，以便后面更新今日壁纸
-            queryUrl = 'http://cn.bing.com/HPImageArchive.aspx?format=js&idx={}&n=1&nc=1421741858945&pid=hp'.format(i)
+            queryUrl = 'http://cn.bing.com/HPImageArchive.aspx?format=js&uhd={}&idx={}&n=1&nc=1421741858945&pid=hp'.format(self.uhd, i)
             self.prepareReply(queryUrl)
         QTimer.singleShot(86400 * 1000, lambda: self.getJson())  # 之前必须是电脑重启开机才有壁纸，为了避免用户不关机只休眠也有壁纸，故如此
 
@@ -143,14 +143,23 @@ class BingNiceWallpapers(QSystemTrayIcon):
 
         picInfo = json.loads(content)
         imageUrl = 'http://cn.bing.com' + picInfo['images'][0]["url"]
+        # NOTE Remove [&w=1920&h=1080]
+        if self.uhd:
+            imageUrl = imageUrl.replace('&w=1920', '').replace('&h=1080', '')
         imageName = picInfo['images'][0]["copyright"].split('(')[0].rstrip()
-
+        imageFormat = os.path.splitext(imageUrl.split('&')[0])[1]  # # 不带点的后缀名
+        if imageName in self.handledImgName:
+            print('already handled:', imageName)
+            return
+        self.handledImgName.append(imageName)
+        
         reply = self.getReply(imageUrl)
         # reply.readyRead.connect(self.__readyRead)
 
         reply.finished.connect(self.downloadFinished)
 
         self.reply2imgName[reply] = imageName
+        self.reply2imgFormat[reply] = imageFormat
 
 
 #     def __readyRead(self):
@@ -158,18 +167,33 @@ class BingNiceWallpapers(QSystemTrayIcon):
 # #        print(self.reply2imgName[reply])
 #         # self.reply2imgName[reply].write(reply.readAll())
 
-
     def downloadFinished(self):
 
         reply = self.sender()
         print(reply.error(), reply.errorString())
-        imgPath = os.path.join(self.wallpaperDir, self.reply2imgName.pop(reply) + '.bmp')
+        imgName = self.reply2imgName.pop(reply)
+        imgFormat = self.reply2imgFormat.pop(reply)
+        if (self.format != 'original') and (self.format != ''):
+            imgFormat += self.format
+        if (imgFormat == ''):
+            imgFormat = 'jpg'  # 默认jpg
+        imgFormat = re.sub(r'^[.]+', '', imgFormat) # 正则移除头部的所有点号
+        imgPath = os.path.join(self.wallpaperDir, imgName + '.' + imgFormat)
         if not reply.error():
+            qImg = QImage.fromData(reply.readAll())
+            # 对图片进行缩放
+            if self.doScale:
+                qImg = qImg.scaledToHeight(self.screenHeight, Qt.SmoothTransformation)
             # If format is 0, QImage will attempt to guess the format by
             # looking at fileName's suffix.   后面这个bmp旨在加快判断速度
-            QImage.fromData(reply.readAll()).scaledToHeight(self.screenHeight, Qt.SmoothTransformation).save(imgPath, 'bmp')
+            # 如果用户选择了原始格式，那么不做任何转换，直接保存，否则按照用户选择的格式保存
+            if (self.format == 'original'):
+                qImg.save(imgPath)
+            else:
+                qImg.save(imgPath, imgFormat)
             print(imgPath)
             self.setWallpaper(imgPath)
+            self.showMessage('今日壁纸已经更新', '快看看你的桌面吧！')
             self.wallpapers = list(map(lambda file: os.path.join(self.wallpaperDir, file), os.listdir(self.wallpaperDir)))
         self.replySet.discard(reply)
 
@@ -181,7 +205,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
 
     def createContextMenu(self):
         trayIconMenu = QMenu()
-        changeWallpaperAction = QAction("换壁纸", self, icon=QIcon(':/icons/update.png'), toolTip='建议点击托盘图标更换壁纸', triggered=lambda: self.changeWallpaper())
+        changeWallpaperAction = QAction("换壁纸", self, icon=QIcon(':/icons/update.png'), toolTip ='建议点击托盘图标更换壁纸',triggered=lambda:self.changeWallpaper())
         self.likeCurrentWallpaperAction = QAction("收藏当前壁纸", self, icon=QIcon(':/icons/like.png'), triggered=self.likeCurrentWallpaper)  # 因为要全局引用，所以加self
         self.lastWallpaperAction = QAction("上一张", self, icon=QIcon(':/icons/last.png'), triggered=lambda: self.setWallpaper(self.lastWallpaper))
         self.removeAction = QAction("删除当前壁纸", self, icon=QIcon(':/icons/delete.png'), triggered=self.removeCurrentWallpaper)
@@ -251,7 +275,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
             self.timer.start(self.timeoutInterval)
 
             print('exists("test_xxx")---------', autorun.exists("BingNiceWallpapers"), sys.argv[0])
-
+            
             if settingsDialog.autoRun.isChecked():
                 autorun.add("BingNiceWallpapers", sys.argv[0])
             else:
@@ -263,12 +287,23 @@ class BingNiceWallpapers(QSystemTrayIcon):
 
     def readSettings(self):
         self.settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "iMath", "BingNiceWallpapers")
-        appDataLocation = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)  # os.path.dirname(self.settings.fileName())  # (QStandardPaths.AppDataLocation)
+        appDataLocation = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)#os.path.dirname(self.settings.fileName())  # (QStandardPaths.AppDataLocation)
+        
         # print(appDataLocation,appDataDir)
+        
+        # [IMPORTANT] Configurations in [BingNiceWallpapers.ini]
+        # [CONFIG] The path to store downloaded wallpapers
         self.pathToWallpaperDir = self.settings.value("pathToWallpaperDir", QStandardPaths.writableLocation(QStandardPaths.PicturesLocation))  # 当第一次在U盘里运行，关闭后，然后copy到电脑上运行，就会得出invalid路径
+        # [CONFIG] The path to store liked wallpapers
         self.pathToLikedWallpaperDir = self.settings.value("pathToLikedWallpaperDir", QStandardPaths.writableLocation(QStandardPaths.PicturesLocation))  # 当第一次在U盘里运行，关闭后，然后copy到电脑上运行，就会得出invalid路径
-
+        # [CONFIG] The interval to change wallpaper, default 600000ms=10min
         self.timeoutInterval = int(self.settings.value("timeoutInterval", 600000))
+        # [CONFIG] Whether to download UHD wallpaper or not, default [0](False)
+        self.uhd = int(self.settings.value("uhd", 0))
+        # [CONFIG] Whether to scale wallpaper to screen height, default [0](False)
+        self.doScale = int(self.settings.value("doScale", 0))
+        # [CONFIG] The format to save wallpaper, default [original], other options: jpg, png, bmp
+        self.format = self.settings.value("format", "original")
 
         self.wallpaperDir = os.path.join(self.pathToWallpaperDir, '必应好壁纸壁纸库')
         self.likedWallpaperDir = os.path.join(self.pathToLikedWallpaperDir, '收藏的必应壁纸')
@@ -360,7 +395,7 @@ class BingNiceWallpapers(QSystemTrayIcon):
                     # by looking at fileName's suffix.   后面这个bmp旨在加快判断速度
                     QImage(imagePath).scaledToHeight(self.screenHeight, Qt.SmoothTransformation).save(newName, 'bmp')
                     win32gui.SystemParametersInfo(win32con.SPI_SETDESKWALLPAPER, newName, win32con.SPIF_UPDATEINIFILE |
-                                                  win32con.SPIF_SENDCHANGE | win32con.SPIF_SENDWININICHANGE)  # 1+2 有啊,https://docs.microsoft.com/en-us/windows/win32/winmsg/about-windows#desktop-window
+                                                  win32con.SPIF_SENDCHANGE | win32con.SPIF_SENDWININICHANGE)  # 1+2 有啊，https://docs.microsoft.com/en-us/windows/win32/winmsg/about-windows#desktop-window
                     os.remove(imagePath)
 
             elif sys.platform.startswith('linux'):
@@ -382,13 +417,14 @@ class BingNiceWallpapers(QSystemTrayIcon):
             else:
                 print('has NewVersion')
                 standardButton = QMessageBox.information(
-                    None, '发现新版本', '确认后将前往官网下载最新版 <strong>必应好壁纸</strong>')  # parent不能是self（Inherits:  QObject），need QWidget
+                    None, '发现新版本', '确认后将前往官网下载最新版 <strong>必应好壁纸</strong>') # parent不能是self（Inherits:  QObject），need QWidget
                 if standardButton == QMessageBox.Ok:
                     QDesktopServices.openUrl(reply.url())
 
         else:
             print('无法访问主页')
             QTimer.singleShot(120000, self.checkUpdate)
+
 
 
 def main():
