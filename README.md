@@ -33,6 +33,14 @@ BingNiceWallpapers can get background images from http://www.bing.com/?mkt=zh-CN
 
    `sudo python3 BingNiceWallpapers.pyw`
 
+# Package the program
+
+- Windows
+
+  Use [PyInstaller](http://www.pyinstaller.org/) to package the program:
+
+  `pip install pyinstaller`
+  `pyinstaller -F -w -i icon.ico BingNiceWallpapers.pyw`
 
 # License
 GPL
